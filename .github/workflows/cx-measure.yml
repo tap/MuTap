@@ -1,0 +1,104 @@
+# Copyright 2026 Timothy Place
+#
+# Throwaway evidence for catenae's docs/design/cancellers.md, section 11.5, kept in catenae at
+# docs/sketches/cancellers/measure/mutap-workflow.yml and run as .github/workflows/cx-measure.yml on
+# MuTap's branch ccr-9a58574d-i0s8qp, which is MuTap at c6ce7a7 with this file alone added (and its
+# own three workflows held to main). Two of 11.5's three numbers, on the hosted runner catenae's
+# legs use: MuTap's default battery timed per test, serially, as MuTap's Linux GCC job runs it;
+# and MuTap's bare-metal selection (the M33's) built for the Cortex-M4 without its FPU, as
+# catenae's soft-float leg builds, and timed per test under qemu-system-arm by the host's clock.
+# The scripts are catenae's, from the commit CATENAE_SHA names.
+
+name: CX measurements
+
+on:
+  push:
+    branches: [ccr-9a58574d-i0s8qp]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CATENAE_SHA: c0f447c790164a4094801463a52296250410bbd8
+
+jobs:
+  battery:
+    name: MuTap's default battery, timed (Linux GCC 13, Release)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          submodules: recursive
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: tap/catenae
+          ref: ${{ env.CATENAE_SHA }}
+          path: catenae
+      - name: The host
+        run: |
+          echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          uname -m; nproc; lscpu | grep -E '^Model name|^CPU\(s\)'
+          g++ --version | head -1; cmake --version | head -1
+      - name: Configure, as MuTap's Linux GCC job
+        run: >
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DMUTAP_WERROR=ON -DMUTAP_BUILD_CAPI=ON
+          -DMUTAP_FINGERPRINT_LEG=linux-gcc
+      - name: Build
+        run: cmake --build build --config Release -j 4
+      - name: Test, serially, as MuTap's Linux GCC job
+        run: |
+          ctest --test-dir build -C Release -N | tail -1
+          ctest --test-dir build -C Release --output-on-failure > ctest.log 2>&1 || echo "ctest exit $?"
+          python3 catenae/docs/sketches/cancellers/measure/summarize.py ctest ctest.log | tee summary.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: battery
+          path: |
+            ctest.log
+            summary.txt
+
+  m4-soft-float:
+    name: MuTap's bare-metal selection on the M4 without its FPU (QEMU)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          submodules: recursive
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          repository: tap/catenae
+          ref: ${{ env.CATENAE_SHA }}
+          path: catenae
+      - name: Install the Arm GNU toolchain and QEMU, as catenae's legs do
+        run: >
+          catenae/scripts/apt_install.sh --no-install-recommends
+          gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-newlib qemu-system-arm
+      - name: The host
+        run: |
+          echo "runner image: ${ImageOS:-unknown} ${ImageVersion:-unknown}"
+          uname -m; nproc; lscpu | grep -E '^Model name|^CPU\(s\)'
+          arm-none-eabi-gcc --version | head -1; qemu-system-arm --version | head -1
+      - name: Configure and build
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/catenae/docs/sketches/cancellers/measure/arm-cortex-m4-soft-mps2.cmake"
+          cmake --build build --target mutap_tests -j 4
+          arm-none-eabi-size build/tests/mutap_tests
+      - name: Run under emulation, each line timed by the host
+        run: |
+          python3 catenae/docs/sketches/cancellers/measure/time_lines.py qemu.log -- \
+            timeout 19800 qemu-system-arm -M mps2-an386 -nographic -semihosting \
+            -kernel build/tests/mutap_tests > /dev/null || echo "exit $?"
+          tail -3 qemu.log
+          python3 catenae/docs/sketches/cancellers/measure/summarize.py gtest qemu.log | tee summary.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ !cancelled() }}
+        with:
+          name: m4-soft-float
+          path: |
+            qemu.log
+            summary.txt
